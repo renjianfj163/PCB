@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { BootInfo, InstallInfo, UpdateCheck } from "../../../shared/protocol.ts";
+import type { BootInfo, DownloadProgress, InstallInfo, UpdateCheck } from "../../../shared/protocol.ts";
 import { loggedInProviders } from "../../../shared/providers.ts";
 import { api } from "../api.ts";
 import { setLocale, t, useLocale } from "../i18n.ts";
@@ -18,6 +18,7 @@ export function Settings({ boot }: { boot: BootInfo | null }) {
 	const [note, setNote] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState<"check" | "install" | "login" | "log" | null>(null);
+	const [progress, setProgress] = useState<DownloadProgress | null>(null);
 
 	useEffect(() => {
 		let alive = true;
@@ -102,19 +103,25 @@ export function Settings({ boot }: { boot: BootInfo | null }) {
 							type="button"
 							className="primary"
 							disabled={busy !== null}
-							onClick={() =>
+							onClick={() => {
+								setProgress({ received: 0, total: null });
 								void run("install", async () => {
-									const result = await api.installUpdate();
-									return result.manual
-										? t("已打开安装包：选一个目录完成安装。")
-										: t("安装包已在后台启动，它会结束这个窗口并装回同一目录。");
-								})
-							}
+									try {
+										const result = await api.installUpdate(setProgress);
+										return result.manual
+											? t("已打开安装包：选一个目录完成安装。")
+											: t("安装包已在后台启动，它会结束这个窗口并装回同一目录。");
+									} finally {
+										setProgress(null);
+									}
+								});
+							}}
 						>
 							{busy === "install" ? t("正在下载…") : t("下载并安装")}
 						</button>
 					) : null}
 				</div>
+				{busy === "install" && progress ? <DownloadBar progress={progress} /> : null}
 			</section>
 
 			<section>
@@ -210,6 +217,44 @@ export function Settings({ boot }: { boot: BootInfo | null }) {
 
 			{error ? <p className="note error-text">{error}</p> : null}
 			{note ? <p className="note">{note}</p> : null}
+		</div>
+	);
+}
+
+/** Megabytes once the file is large enough to bother; smaller pieces stay in KB. */
+function sizeText(bytes: number): string {
+	if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+	if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+	return `${bytes} B`;
+}
+
+function DownloadBar({ progress }: { progress: DownloadProgress }) {
+	const ratio = progress.total ? Math.min(1, progress.received / progress.total) : null;
+	const pct = ratio === null ? null : Math.floor(ratio * 100);
+	const caption =
+		progress.total !== null
+			? t("已下载 {got} / {all}（{pct}%）", {
+					got: sizeText(progress.received),
+					all: sizeText(progress.total),
+					pct: pct ?? 0,
+				})
+			: progress.received > 0
+				? t("已下载 {got}", { got: sizeText(progress.received) })
+				: null;
+	return (
+		<div className="update-progress-block">
+			<div
+				className={`update-progress${ratio === null ? " indeterminate" : ""}`}
+				role="progressbar"
+				aria-valuemin={0}
+				aria-valuemax={progress.total ?? undefined}
+				aria-valuenow={ratio === null ? undefined : progress.received}
+				aria-valuetext={caption ?? t("正在下载…")}
+				aria-label={t("正在下载…")}
+			>
+				<div className="update-progress-bar" style={ratio === null ? undefined : { width: `${ratio * 100}%` }} />
+			</div>
+			{caption ? <p className="note update-progress-label">{caption}</p> : null}
 		</div>
 	);
 }

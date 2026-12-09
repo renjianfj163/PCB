@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { AgentMessage, SessionState } from "../../../shared/protocol.ts";
 import { turnErrorDetail } from "../../../shared/turn-error.ts";
 import { imageSources, mergePending, phaseOf, promptImageSrc, userEntryId, userText } from "../adapters.ts";
@@ -47,6 +47,66 @@ function toolCalls(message: AgentMessage): Array<{ id: string; name: string; arg
 	return calls;
 }
 
+function IconCopy() {
+	return (
+		<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden>
+			<rect x="5.5" y="5.5" width="8" height="8" rx="1.6" fill="none" stroke="currentColor" strokeWidth="1.3" />
+			<path
+				d="M10.5 5.5v-1a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4.5V10A1.5 1.5 0 0 0 4 11.5h1"
+				fill="none"
+				stroke="currentColor"
+				strokeWidth="1.3"
+			/>
+		</svg>
+	);
+}
+
+function IconCopied() {
+	return (
+		<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden>
+			<path d="M3.2 8.2 6.4 11.4 12.8 4.6" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+		</svg>
+	);
+}
+
+/** Quiet copy control under a finished message. Nothing to copy means no button. */
+function CopyButton({ text }: { text: string }) {
+	const [copied, setCopied] = useState(false);
+	const timer = useRef<number | null>(null);
+	useEffect(
+		() => () => {
+			if (timer.current !== null) window.clearTimeout(timer.current);
+		},
+		[],
+	);
+	if (!text.trim()) return null;
+	const label = copied ? t("已复制") : t("复制");
+	return (
+		<div className="message-actions">
+			<button
+				type="button"
+				className="icon-btn copy-btn"
+				title={label}
+				aria-label={label}
+				onClick={() => {
+					void navigator.clipboard.writeText(text).then(
+						() => {
+							setCopied(true);
+							if (timer.current !== null) window.clearTimeout(timer.current);
+							timer.current = window.setTimeout(() => setCopied(false), 1500);
+						},
+						() => {
+							// clipboard blocked: the title still says 复制
+						},
+					);
+				}}
+			>
+				{copied ? <IconCopied /> : <IconCopy />}
+			</button>
+		</div>
+	);
+}
+
 export function ToolCard({ tool }: { tool: ToolActivity }) {
 	const [open, setOpen] = useState(false);
 	const summary = argsSummary(tool.args);
@@ -81,12 +141,12 @@ function AssistantMessage({
 	if (failure !== null) {
 		// The provider refused the turn: no text, no tool call. Saying so is the
 		// difference between "it is thinking" and "it is broken".
+		const errorText = failure ? `${t("模型没有回应")}：${failure}` : t("模型没有回应，也没有说明原因。");
 		return (
 			<div className="message assistant failed">
 				<div className="message-role">{t("助手")}</div>
-				<p className="message-error">
-					{failure ? `${t("模型没有回应")}：${failure}` : t("模型没有回应，也没有说明原因。")}
-				</p>
+				<p className="message-error">{errorText}</p>
+				<CopyButton text={errorText} />
 			</div>
 		);
 	}
@@ -127,11 +187,13 @@ function AssistantMessage({
 				const activity = tools[call.id] ?? { name: call.name, args: call.args, output: "", status: "running" as const };
 				return <ToolCard key={call.id} tool={activity} />;
 			})}
+			{streaming || texts.length === 0 ? null : <CopyButton text={texts.join("\n\n")} />}
 		</div>
 	);
 }
 
 export function Transcript({
+	sessionId,
 	messages,
 	turn,
 	live,
@@ -144,6 +206,7 @@ export function Transcript({
 	canRewind = false,
 	onRewind,
 }: {
+	sessionId: string;
 	messages: AgentMessage[];
 	turn: AgentMessage[];
 	live: AgentMessage | null;
@@ -161,6 +224,61 @@ export function Transcript({
 }) {
 	// One row asks for confirmation at a time; the id is the row's session entry.
 	const [confirming, setConfirming] = useState<string | null>(null);
+	const scroller = useRef<HTMLDivElement>(null);
+	/** Follow the latest line until the reader scrolls up to look at an earlier one. */
+	const stick = useRef(true);
+	const lastTop = useRef(0);
+	const pinning = useRef(false);
+	const sessionSeen = useRef(sessionId);
+	const pendingSeen = useRef(pending.length);
+	// Tool cards grow without a new message. A length is enough to notice that,
+	// and stays 0 when this conversation has no tools yet.
+	let toolTail = 0;
+	for (const tool of Object.values(tools)) toolTail += tool.output.length;
+
+	const pin = (node: HTMLDivElement) => {
+		// The assignment scrolls, and that event is not the reader moving.
+		pinning.current = true;
+		node.scrollTop = node.scrollHeight;
+		lastTop.current = node.scrollTop;
+		pinning.current = false;
+	};
+
+	// Opening a conversation lands on the latest line, including history that
+	// arrives a moment later. A turn already in view keeps following the tail.
+	useLayoutEffect(() => {
+		const node = scroller.current;
+		if (!node) return;
+		const opened = sessionSeen.current !== sessionId;
+		const sent = pending.length > pendingSeen.current;
+		sessionSeen.current = sessionId;
+		pendingSeen.current = pending.length;
+		if (opened || sent) stick.current = true;
+		if (stick.current) pin(node);
+	}, [sessionId, messages, turn, live, pending, outputs, toolTail]);
+
+	// Pictures take their height after the text, and the tail moves down with them.
+	useEffect(() => {
+		const node = scroller.current;
+		if (!node) return;
+		const onLoad = (event: Event) => {
+			if (!stick.current || !(event.target instanceof HTMLImageElement)) return;
+			pin(node);
+		};
+		node.addEventListener("load", onLoad, true);
+		return () => node.removeEventListener("load", onLoad, true);
+	}, []);
+
+	const onScroll = () => {
+		const node = scroller.current;
+		if (!node || pinning.current) return;
+		const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
+		const movedUp = node.scrollTop < lastTop.current - 1;
+		lastTop.current = node.scrollTop;
+		// Still on the tail: keep following. Only leaving it counts as reading above.
+		if (distance < 24) stick.current = true;
+		else if (movedUp) stick.current = false;
+	};
 	const seenToolCalls = new Set<string>();
 	// Tool results from history give finished cards their output; live frames win.
 	const callsById = new Map<string, { id: string; name: string; args: unknown }>();
@@ -188,7 +306,7 @@ export function Transcript({
 	for (const [id, activity] of Object.entries(tools)) resolved[id] = activity;
 
 	return (
-		<div className="transcript">
+		<div className="transcript" ref={scroller} onScroll={onScroll}>
 			{rows.map((row, index) => {
 				if (row.kind === "pending") {
 					return (
@@ -202,6 +320,7 @@ export function Transcript({
 								</div>
 							) : null}
 							{row.entry.text ? <div className="user-text">{row.entry.text}</div> : null}
+							{row.entry.text ? <CopyButton text={row.entry.text} /> : null}
 						</div>
 					);
 				}
@@ -245,6 +364,7 @@ export function Transcript({
 									) : null}
 								</div>
 							) : null}
+							{body.trim() ? <CopyButton text={body} /> : null}
 							{entryId && confirming === entryId ? (
 								<div className="rewind-confirm">
 									<p>{t("回到这句之前？这句和后面的对话会离开当前路径，文件不会改。")}</p>

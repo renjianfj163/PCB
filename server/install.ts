@@ -11,9 +11,9 @@ import { execFileSync, spawn } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { InstallInfo, UpdateCheck } from "../shared/protocol.ts";
+import type { DownloadProgress, InstallInfo, UpdateCheck } from "../shared/protocol.ts";
 import { isNewer } from "../shared/version.ts";
 
 const LATEST_RELEASE = "https://api.github.com/repos/renjianfj163/PCB/releases/latest";
@@ -80,6 +80,7 @@ interface Release {
 	version: string;
 	url: string;
 	notes: string;
+	size: number | null;
 }
 
 async function latestRelease(): Promise<Release> {
@@ -90,14 +91,16 @@ async function latestRelease(): Promise<Release> {
 	const data = (await reply.json()) as {
 		tag_name?: string;
 		body?: string;
-		assets?: Array<{ name?: string; browser_download_url?: string }>;
+		assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
 	};
 	const asset = (data.assets ?? []).find(item => /^PCB-.*\.exe$/i.test(String(item.name ?? "")));
 	if (!asset?.browser_download_url) throw new Error("这个发布里没有 Windows 安装包");
+	const size = typeof asset.size === "number" && asset.size > 0 ? asset.size : null;
 	return {
 		version: String(data.tag_name ?? "").replace(/^v/, ""),
 		url: asset.browser_download_url,
 		notes: String(data.body ?? ""),
+		size,
 	};
 }
 
@@ -112,10 +115,71 @@ export async function checkUpdate(root: string): Promise<UpdateCheck> {
 			url: release.url,
 			notes: release.notes,
 			hasUpdate: isNewer(release.version, current),
+			size: release.size,
 		};
 	} catch (error) {
 		return { current, latest: null, url: null, notes: "", hasUpdate: false, error: (error as Error).message };
 	}
+}
+
+function contentLength(reply: Response): number | null {
+	const raw = reply.headers.get("content-length");
+	if (!raw || !/^\d+$/.test(raw)) return null;
+	const value = Number(raw);
+	return value > 0 ? value : null;
+}
+
+/**
+ * Count bytes as they pass, and report at most every `minIntervalMs`.
+ * The last byte is always reported, so a fast file still ends on its real size.
+ */
+export function downloadProgressTransform(
+	total: number | null,
+	onProgress: (progress: DownloadProgress) => void,
+	minIntervalMs = 80,
+): Transform {
+	let received = 0;
+	let last = 0;
+	let reported = -1;
+	const emit = (force: boolean) => {
+		const now = Date.now();
+		if (!force && now - last < minIntervalMs) return;
+		if (received === reported) return;
+		last = now;
+		reported = received;
+		onProgress({ received, total });
+	};
+	return new Transform({
+		transform(chunk, _encoding, callback) {
+			received += Buffer.byteLength(chunk as Buffer);
+			emit(total !== null && received >= total);
+			callback(null, chunk);
+		},
+		flush(callback) {
+			emit(true);
+			callback();
+		},
+	});
+}
+
+/** Save `url` to `file`. Progress is the bytes written, not a guess. */
+export async function downloadRelease(
+	url: string,
+	file: string,
+	onProgress?: (progress: DownloadProgress) => void,
+	signal?: AbortSignal,
+	totalHint?: number | null,
+): Promise<void> {
+	const reply = await fetch(url, { headers: { "user-agent": USER_AGENT }, redirect: "follow", signal });
+	if (!reply.ok || !reply.body) throw new Error(`下载失败：HTTP ${reply.status}`);
+	// The CDN sometimes omits Content-Length. GitHub's asset size is the same file.
+	const total = contentLength(reply) ?? (totalHint && totalHint > 0 ? totalHint : null);
+	await pipeline(
+		Readable.fromWeb(reply.body as Parameters<typeof Readable.fromWeb>[0]),
+		downloadProgressTransform(total, progress => onProgress?.(progress)),
+		createWriteStream(file),
+		{ signal },
+	);
 }
 
 /**
@@ -123,14 +187,17 @@ export async function checkUpdate(root: string): Promise<UpdateCheck> {
  * is upgraded in place and reopened; a checkout without a registered folder gets
  * the installer's own first screen, so the user picks the folder themselves.
  */
-export async function downloadAndRun(url: string, version: string): Promise<{ manual: boolean }> {
+export async function downloadAndRun(
+	url: string,
+	version: string,
+	onProgress?: (progress: DownloadProgress) => void,
+	signal?: AbortSignal,
+	totalHint?: number | null,
+): Promise<{ manual: boolean }> {
 	const folder = join(tmpdir(), "pcb-update");
 	mkdirSync(folder, { recursive: true });
 	const file = join(folder, `PCB-${version}-windows-x64.exe`);
-
-	const reply = await fetch(url, { headers: { "user-agent": USER_AGENT }, redirect: "follow" });
-	if (!reply.ok || !reply.body) throw new Error(`下载失败：HTTP ${reply.status}`);
-	await pipeline(Readable.fromWeb(reply.body as Parameters<typeof Readable.fromWeb>[0]), createWriteStream(file));
+	await downloadRelease(url, file, onProgress, signal, totalHint);
 
 	const dir = registeredDir();
 	spawn(file, dir ? ["--silent", "--dir", dir, "--relaunch"] : [], { detached: true, stdio: "ignore" }).unref();

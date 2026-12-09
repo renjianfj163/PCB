@@ -257,8 +257,17 @@ export interface UpdateCheck {
 	url: string | null;
 	notes: string;
 	hasUpdate: boolean;
+	/** Installer size in bytes, when GitHub reported one. */
+	size?: number | null;
 	/** Set when GitHub could not be read; `latest` is null then. */
 	error?: string;
+}
+
+/** Bytes of the installer that have reached the temp folder. */
+export interface DownloadProgress {
+	received: number;
+	/** From Content-Length. Null when the response did not say how big it is. */
+	total: number | null;
 }
 
 export interface CreateSessionBody {

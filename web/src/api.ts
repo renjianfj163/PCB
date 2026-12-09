@@ -11,6 +11,7 @@ import type {
 	ExecResult,
 	FilePreview,
 	FrameCheck,
+	DownloadProgress,
 	InstallInfo,
 	ModelsInfo,
 	PageShot,
@@ -47,6 +48,66 @@ async function json<T>(path: string, init?: RequestInit): Promise<T> {
 		throw new Error(t(message));
 	}
 	return body as T;
+}
+
+/** The install route writes one JSON object per line, then closes. */
+async function readDownload(
+	path: string,
+	onProgress: (progress: DownloadProgress) => void,
+): Promise<{ ok: true; manual: boolean }> {
+	const response = await fetch(path, {
+		method: "POST",
+		headers: { "content-type": "application/json", "x-pcb-request": "1" },
+	});
+	if (!response.ok) {
+		const text = await response.text();
+		let message = `HTTP ${response.status}`;
+		try {
+			const body = text ? (JSON.parse(text) as { error?: string }) : {};
+			if (body.error) message = body.error;
+		} catch {
+			// A non-JSON error page still becomes the status line above.
+		}
+		throw new Error(t(message));
+	}
+	if (!response.body) throw new Error(t("下载失败：没有响应"));
+
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder();
+	let buf = "";
+	let manual: boolean | null = null;
+	const take = (line: string) => {
+		if (!line) return;
+		const event = JSON.parse(line) as
+			| { t: "progress"; received: number; total: number | null }
+			| { t: "done"; manual: boolean }
+			| { t: "error"; error: string };
+		if (event.t === "progress") {
+			onProgress({
+				received: Number(event.received) || 0,
+				total: typeof event.total === "number" && event.total > 0 ? event.total : null,
+			});
+		} else if (event.t === "done") {
+			manual = Boolean(event.manual);
+		} else if (event.t === "error") {
+			throw new Error(t(event.error || "下载中断了"));
+		}
+	};
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		buf += decoder.decode(value, { stream: true });
+		let nl = buf.indexOf("\n");
+		while (nl >= 0) {
+			take(buf.slice(0, nl).trim());
+			buf = buf.slice(nl + 1);
+			nl = buf.indexOf("\n");
+		}
+	}
+	buf += decoder.decode();
+	if (buf.trim()) take(buf.trim());
+	if (manual === null) throw new Error(t("下载中断了"));
+	return { ok: true, manual };
 }
 
 export const api = {
@@ -197,8 +258,11 @@ export const api = {
 	/** Re-reads the login state from omp, without needing a conversation. */
 	refreshAuth: () => json<{ auth: BootInfo["auth"] }>("/api/auth/refresh", { method: "POST" }),
 
-	/** Downloads the release and starts the installer; `manual` means it shows its own first screen. */
-	installUpdate: () => json<{ ok: true; manual: boolean }>("/api/update/install", { method: "POST" }),
+	/**
+	 * Downloads the release and starts the installer. `onProgress` fires as bytes
+	 * arrive; `manual` means the installer shows its own first screen.
+	 */
+	installUpdate: (onProgress: (progress: DownloadProgress) => void) => readDownload("/api/update/install", onProgress),
 
 	/** Opens a console running `omp login`. */
 	login: () => json<{ ok: true }>("/api/login", { method: "POST" }),

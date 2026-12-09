@@ -582,6 +582,7 @@ export default function App() {
 				{session ? (
 					<>
 						<Transcript
+							sessionId={session.id}
 							messages={messages}
 							turn={turn}
 							live={state.live[session.id] ?? null}

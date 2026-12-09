@@ -142,6 +142,10 @@ const EN: Record<string, string> = {
 	"正在检查…": "Checking…",
 	"检查更新": "Check for updates",
 	"正在下载…": "Downloading…",
+	"已下载 {got} / {all}（{pct}%）": "Downloaded {got} / {all} ({pct}%)",
+	"已下载 {got}": "Downloaded {got}",
+	"下载失败：没有响应": "Download failed: no response.",
+	"下载中断了": "The download stopped.",
 	"下载并安装": "Download and install",
 	"已打开安装包：选一个目录完成安装。": "The installer is open — pick a folder to finish.",
 	"安装包已在后台启动，它会结束这个窗口并装回同一目录。":
@@ -199,6 +203,8 @@ const EN: Record<string, string> = {
 		"The process behind this conversation has exited. Resume it to carry on.",
 	"恢复中…": "Resuming…",
 	"说你想做什么…": "What should it do?",
+	"这一轮还在跑，可以接着写，发出去会排队":
+		"This turn is still running — keep typing and it will be queued.",
 	"上下文 {n}%": "Context {n}%",
 	"压缩": "Compact",
 	"压缩中…": "Compacting…",
@@ -261,6 +267,7 @@ const EN: Record<string, string> = {
 	"先描述你想做的事，助手会先给出计划，你同意之后它才动手。":
 		"Describe what you want. The assistant writes a plan first and only acts once you agree.",
 	"点下面的「恢复会话」接着聊。": "Use Resume below to continue.",
+	"复制": "Copy",
 	"回到这句之前": "Rewind to before this",
 	"回到这句之前？这句和后面的对话会离开当前路径，文件不会改。":
 		"Rewind to before this message? It and the replies after it leave the active path. Files are not touched.",

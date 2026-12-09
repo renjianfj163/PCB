@@ -91,6 +91,10 @@ export function Composer({
 	}, []);
 	const streaming = state?.streaming === true;
 	const compacting = state?.compacting === true;
+	// isStreaming drops while tools run and between messages. The session stays
+	// "running" from agent_start until session_settled, which is the whole turn.
+	const running = session.status === "running" || streaming;
+	const busyTurn = running || compacting;
 
 	// The menu needs this conversation's own catalog: omp answers per run.
 	const [models, setModels] = useState<ModelsInfo["models"]>([]);
@@ -193,7 +197,15 @@ export function Composer({
 					ref={textAreaRef}
 					value={text}
 					disabled={disabled}
-					placeholder={disabled ? t("会话已结束，先恢复") : t("说你想做什么…")}
+					placeholder={
+						disabled
+							? t("会话已结束，先恢复")
+							: running
+								? t("这一轮还在跑，可以接着写，发出去会排队")
+								: compacting
+									? t("正在压缩上下文…")
+									: t("说你想做什么…")
+					}
 					rows={2}
 					onChange={event => writeText(session.id, event.target.value)}
 					onPaste={picks.onPaste}
@@ -231,9 +243,9 @@ export function Composer({
 						<button
 							type="button"
 							className="composer-compact"
-							disabled={disabled || streaming || compacting}
+							disabled={disabled || running || compacting}
 							title={
-								streaming
+								running
 									? t("这一轮还在跑，停下来再压缩")
 									: t("把目前的对话压成摘要，腾出上下文")
 							}
@@ -257,7 +269,7 @@ export function Composer({
 							<option value="build">{t("执行")}</option>
 							<option value="chat">{t("聊天")}</option>
 						</select>
-						{streaming ? (
+						{busyTurn ? (
 							<button type="button" className="danger" onClick={() => void onAbort()}>
 								{t("停止")}
 							</button>

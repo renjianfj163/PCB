@@ -458,14 +458,44 @@ export class App {
 
 		// Downloading runs only after the page has shown the release and the user
 		// pressed the button; there is no background check and no background install.
+		// The body is one JSON object per line: progress while the file arrives,
+		// then done or error. One JSON reply would leave the page on "Downloading…"
+		// until the whole installer had landed.
 		if (head === "update" && id === "install" && method === "POST") {
 			const check = await checkUpdate(this.#deps.root);
 			if (!check.hasUpdate || !check.latest || !check.url) {
 				this.#json(response, 400, { error: "没有可安装的更新" });
 				return;
 			}
-			const result = await downloadAndRun(check.url, check.latest);
-			this.#json(response, 200, { ok: true, manual: result.manual });
+			response.writeHead(200, {
+				"content-type": "application/x-ndjson; charset=utf-8",
+				"cache-control": "no-cache, no-transform",
+				connection: "keep-alive",
+				"x-accel-buffering": "no",
+			});
+			const abort = new AbortController();
+			const onClose = () => {
+				if (!response.writableEnded) abort.abort();
+			};
+			response.on("close", onClose);
+			const send = (event: unknown) => {
+				if (!response.writableEnded) response.write(`${JSON.stringify(event)}\n`);
+			};
+			try {
+				const result = await downloadAndRun(
+					check.url,
+					check.latest,
+					progress => send({ t: "progress", received: progress.received, total: progress.total }),
+					abort.signal,
+					check.size,
+				);
+				send({ t: "done", ok: true, manual: result.manual });
+			} catch (error) {
+				if (!abort.signal.aborted) send({ t: "error", error: (error as Error).message });
+			} finally {
+				response.off("close", onClose);
+				if (!response.writableEnded) response.end();
+			}
 			return;
 		}
 

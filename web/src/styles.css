@@ -868,6 +868,18 @@ pre {
 	margin-bottom: 4px;
 }
 
+/* Quiet copy control under a finished message, lined up with the text. */
+.message-actions {
+	display: flex;
+	align-items: center;
+	margin-top: 2px;
+	margin-left: -6px;
+}
+
+.copy-btn {
+	color: var(--dim);
+}
+
 /* A turn the provider refused: no text came back, so this line is all there is. */
 .message-error {
 	margin: 0;
@@ -3605,6 +3617,53 @@ body.resizing {
 
 .settings .error-text {
 	color: var(--warn);
+}
+
+.settings .update-progress-block {
+	margin-top: 12px;
+}
+
+.settings .update-progress {
+	height: 8px;
+	border-radius: 999px;
+	background: var(--bg-sunken);
+	overflow: hidden;
+}
+
+.settings .update-progress-bar {
+	display: block;
+	height: 100%;
+	width: 0;
+	border-radius: inherit;
+	background: var(--accent);
+	transition: width 120ms linear;
+}
+
+.settings .update-progress.indeterminate .update-progress-bar {
+	width: 36%;
+	transition: none;
+	animation: update-progress-slide 1.1s ease-in-out infinite;
+}
+
+@keyframes update-progress-slide {
+	0% {
+		transform: translateX(-120%);
+	}
+	100% {
+		transform: translateX(320%);
+	}
+}
+
+.settings .update-progress-label {
+	margin-top: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.settings .update-progress.indeterminate .update-progress-bar {
+		animation: none;
+		width: 100%;
+		opacity: 0.45;
+	}
 }
 
 /* first run: login layer over the window, never a blocked one */
