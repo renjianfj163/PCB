@@ -94,6 +94,10 @@ export function Composer({
 	// isStreaming drops while tools run and between messages. The session stays
 	// "running" from agent_start until session_settled, which is the whole turn.
 	const running = session.status === "running" || streaming;
+	// One stop is enough. Further clicks while the first abort is still waiting
+	// only queue more `abort` calls that all return success together.
+	const [stoppingFor, setStoppingFor] = useState<string | null>(null);
+	const stopping = stoppingFor === session.id;
 	const busyTurn = running || compacting;
 
 	// The menu needs this conversation's own catalog: omp answers per run.
@@ -270,8 +274,20 @@ export function Composer({
 							<option value="chat">{t("聊天")}</option>
 						</select>
 						{busyTurn ? (
-							<button type="button" className="danger" onClick={() => void onAbort()}>
-								{t("停止")}
+							<button
+								type="button"
+								className="danger"
+								disabled={stopping}
+								onClick={() => {
+									if (stopping) return;
+									const sessionId = session.id;
+									setStoppingFor(sessionId);
+									void onAbort().finally(() =>
+										setStoppingFor(current => (current === sessionId ? null : current)),
+									);
+								}}
+							>
+								{stopping ? t("正在停止…") : t("停止")}
 							</button>
 						) : (
 							<button

@@ -388,6 +388,19 @@ export function Transcript({
 						</div>
 					);
 				}
+				if (message.role === "compactionSummary") {
+					const before = typeof message.tokensBefore === "number" ? message.tokensBefore : null;
+					const after = typeof message.tokensAfter === "number" ? message.tokensAfter : null;
+					const text =
+						before !== null && after !== null
+							? t("上下文已压缩，从 {before} 收到 {after}。上面的原话还在。", { before, after })
+							: t("上下文已压缩。上面的原话还在。");
+					return (
+						<div className="compaction-mark" role="separator" key={index}>
+							<span>{text}</span>
+						</div>
+					);
+				}
 				if (message.role === "assistant") {
 					return <AssistantMessage key={index} message={message} tools={resolved} streaming={false} />;
 				}

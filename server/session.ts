@@ -51,6 +51,10 @@ interface RpcGetState {
 	thinkingLevel?: string;
 	isStreaming?: boolean;
 	isCompacting?: boolean;
+	/** Same predicate omp uses before it emits `session_settled`. Absent on older builds. */
+	isSettled?: boolean;
+	hasPendingAsyncWork?: boolean;
+	queuedMessageCount?: number;
 	contextUsage?: SessionState["contextUsage"];
 	todoPhases?: SessionState["todos"];
 	queuedMessages?: { steering?: string[]; followUp?: string[] };
@@ -59,6 +63,28 @@ interface RpcGetState {
 	sessionFile?: string | null;
 	sessionId?: string | null;
 	sessionName?: string | null;
+}
+
+/**
+ * After a user abort returns, whether the stop button should go away.
+ *
+ * The button stays up from `agent_start` until `session_settled`. That frame is
+ * easy to miss: abort already waited the turn out, then a burst of extra clicks
+ * each get `success` while the shell still looks busy. A settled snapshot, or an
+ * idle one with nothing queued and no background job, means the turn is over.
+ * Streaming, compacting, a queued follow-up, or pending async work keeps it.
+ */
+export function idleAfterUserAbort(input: {
+	streaming: boolean;
+	compacting: boolean;
+	settled: boolean | null;
+	pendingAsync: boolean;
+	queued: number;
+}): boolean {
+	if (input.streaming || input.compacting) return false;
+	if (input.settled === true) return true;
+	if (input.pendingAsync || input.queued > 0) return false;
+	return true;
 }
 
 interface RpcModelInfo extends ModelRef {
@@ -211,6 +237,101 @@ export function attachUserEntryIds(
 	});
 }
 
+interface TreeNode {
+	id: string;
+	parentId?: string;
+	type?: string;
+	timestamp?: unknown;
+	message?: unknown;
+	method?: unknown;
+	firstKeptEntryId?: unknown;
+	tokensBefore?: unknown;
+	tokensAfter?: unknown;
+}
+
+/** The active branch, root first. No leaf means the file's append order. */
+function activeNodes(entries: unknown, leafId?: unknown): TreeNode[] {
+	const rows: TreeNode[] = [];
+	const byId = new Map<string, TreeNode>();
+	for (const row of Array.isArray(entries) ? entries : []) {
+		if (!row || typeof row !== "object" || !("id" in row) || typeof row.id !== "string") continue;
+		const node = row as TreeNode;
+		rows.push(node);
+		byId.set(node.id, node);
+	}
+	if (typeof leafId !== "string" || !byId.has(leafId)) return rows;
+	const chain: TreeNode[] = [];
+	const seen = new Set<string>();
+	let cursor: string | undefined = leafId;
+	while (cursor && !seen.has(cursor)) {
+		seen.add(cursor);
+		const node = byId.get(cursor);
+		if (!node) break;
+		chain.push(node);
+		cursor = node.parentId;
+	}
+	return chain.reverse();
+}
+
+function entryTime(node: TreeNode): number | undefined {
+	const raw = node.timestamp;
+	if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+	if (typeof raw === "string") {
+		const parsed = Date.parse(raw);
+		if (!Number.isNaN(parsed)) return parsed;
+	}
+	return undefined;
+}
+
+/**
+ * The conversation as a person reads it. `get_messages` is the model context:
+ * a snapcompact drops everything before its cut and the opening line vanishes.
+ * The session tree still has that line. Walk the active branch and keep every
+ * message, with a marker where a compaction fired.
+ */
+export function displayTranscript(entries: unknown, leafId?: unknown): AgentMessage[] {
+	const path = activeNodes(entries, leafId);
+	const messages: AgentMessage[] = [];
+	for (let index = 0; index < path.length; index++) {
+		const node = path[index];
+		if (!node) continue;
+		if (node.type === "compaction") {
+			const next = path[index + 1];
+			// A snapcompact frame-rescue is the same cut written again. One marker.
+			if (
+				next?.type === "compaction" &&
+				node.method === "snapcompact" &&
+				next.method === "snapcompact" &&
+				next.parentId === node.id &&
+				next.firstKeptEntryId === node.firstKeptEntryId &&
+				next.tokensBefore === node.tokensBefore
+			) {
+				continue;
+			}
+			const time = entryTime(node);
+			messages.push({
+				role: "compactionSummary",
+				content: [],
+				...(time !== undefined ? { timestamp: time } : {}),
+				...(typeof node.tokensBefore === "number" ? { tokensBefore: node.tokensBefore } : {}),
+				...(typeof node.tokensAfter === "number" ? { tokensAfter: node.tokensAfter } : {}),
+				...(typeof node.method === "string" ? { method: node.method } : {}),
+			});
+			continue;
+		}
+		if (node.type !== "message" || !node.message || typeof node.message !== "object") continue;
+		const message = { ...(node.message as AgentMessage) };
+		if (!Array.isArray(message.content)) message.content = [];
+		if (message.role === "user") message.entryId = node.id;
+		if (typeof message.timestamp !== "number") {
+			const time = entryTime(node);
+			if (time !== undefined) message.timestamp = time;
+		}
+		messages.push(message);
+	}
+	return messages;
+}
+
 /**
  * Mirror one streamed message where its own timestamp says, not where it arrives.
  * A steering message is committed after the reply it caused, so a plain append puts
@@ -250,6 +371,15 @@ export class PcbSession {
 	#deps: SessionDeps;
 	#client: RpcClient | undefined;
 	#status: SessionStatus = "starting";
+	/** Bumps on `agent_start`, so a turn that began during abort is not marked idle. */
+	#runEpoch = 0;
+	#abortSnapshot: { settled: boolean | null; pendingAsync: boolean; queued: number } = {
+		settled: null,
+		pendingAsync: false,
+		queued: 0,
+	};
+	/** Bumps only when `get_state` succeeds, so a failed refresh cannot clear the button. */
+	#stateEpoch = 0;
 	#state: SessionState = { ...EMPTY_STATE };
 	#messages: AgentMessage[] = [];
 	#dialogs = new Map<string, DialogRequest>();
@@ -549,6 +679,7 @@ export class PcbSession {
 				this.#onUiRequest(frame);
 				return;
 			case "agent_start":
+				this.#runEpoch += 1;
 				this.#status = "running";
 				this.#broadcastSession();
 				this.#deps.hub.broadcast({ t: "frame", sessionId: this.record.id, frame });
@@ -647,6 +778,12 @@ export class PcbSession {
 				client.call<RpcGetState>({ type: "get_state" }),
 				client.call<RpcSessionStats>({ type: "get_session_stats" }).catch(() => null),
 			]);
+			const queuedLists = (data.queuedMessages?.steering?.length ?? 0) + (data.queuedMessages?.followUp?.length ?? 0);
+			this.#abortSnapshot = {
+				settled: typeof data.isSettled === "boolean" ? data.isSettled : null,
+				pendingAsync: data.hasPendingAsyncWork === true,
+				queued: typeof data.queuedMessageCount === "number" ? data.queuedMessageCount : queuedLists,
+			};
 			this.#state = {
 				streaming: data.isStreaming === true,
 				compacting: data.isCompacting === true,
@@ -671,6 +808,7 @@ export class PcbSession {
 				this.record.name = data.sessionName;
 				this.#broadcastSession();
 			}
+			this.#stateEpoch += 1;
 			this.#deps.hub.broadcast({ t: "state", sessionId: this.record.id, state: this.#state });
 		} catch (error) {
 			this.#deps.onLog?.(`[${this.record.id}] get_state: ${(error as Error).message}`);
@@ -686,11 +824,17 @@ export class PcbSession {
 		// is empty, so a streaming resumed session still fetches once.
 		if (this.#state.streaming && this.#messages.length > 0) return this.#messages;
 		try {
-			const data = await client.call<{ messages: AgentMessage[] }>({ type: "get_messages" });
-			const messages = Array.isArray(data?.messages) ? data.messages : [];
-			// The tree carries the entry ids a rewind needs; the message array does not.
 			const tree = await this.#tree();
-			this.#messages = attachUserEntryIds(messages, tree.entries, tree.leafId);
+			// The tree is the scrollback. get_messages is only the model context,
+			// which a compaction has already cut down.
+			const displayed = displayTranscript(tree.entries, tree.leafId);
+			if (displayed.length > 0) {
+				this.#messages = displayed;
+			} else {
+				const data = await client.call<{ messages: AgentMessage[] }>({ type: "get_messages" });
+				const messages = Array.isArray(data?.messages) ? data.messages : [];
+				this.#messages = attachUserEntryIds(messages, tree.entries, tree.leafId);
+			}
 			this.#deps.hub.broadcast({ t: "messages", sessionId: this.record.id, messages: this.#messages });
 		} catch (error) {
 			this.#deps.onLog?.(`[${this.record.id}] get_messages: ${(error as Error).message}`);
@@ -998,7 +1142,26 @@ export class PcbSession {
 	}
 
 	async abort(): Promise<void> {
+		const epoch = this.#runEpoch;
+		const seen = this.#stateEpoch;
 		await this.#requireClient().call({ type: "abort" });
+		const state = await this.refreshState();
+		// A failed get_state leaves the previous snapshot. Don't trust it.
+		if (this.#stateEpoch === seen) return;
+		// A turn that started while this abort was in flight owns the button.
+		if (this.#runEpoch !== epoch) return;
+		if (
+			idleAfterUserAbort({
+				streaming: state.streaming,
+				compacting: state.compacting,
+				settled: this.#abortSnapshot.settled,
+				pendingAsync: this.#abortSnapshot.pendingAsync,
+				queued: this.#abortSnapshot.queued,
+			})
+		) {
+			this.#status = "idle";
+			this.#broadcastSession();
+		}
 	}
 
 	async setPhase(phase: Phase): Promise<void> {

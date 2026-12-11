@@ -857,6 +857,26 @@ pre {
 	gap: 18px;
 }
 
+/* A compaction cut. The lines above it stayed in the session; only the model context moved on. */
+.compaction-mark {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	margin: 4px 0;
+	color: var(--dim);
+	font-size: 12px;
+	line-height: 1.4;
+	text-align: center;
+}
+
+.compaction-mark::before,
+.compaction-mark::after {
+	content: "";
+	flex: 1;
+	height: 1px;
+	background: var(--border);
+}
+
 .message {
 	max-width: 820px;
 	width: 100%;

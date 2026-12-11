@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentMessage } from "../shared/protocol.ts";
-import { attachUserEntryIds, rewindFailureText } from "../server/session.ts";
+import { attachUserEntryIds, displayTranscript, rewindFailureText } from "../server/session.ts";
 import { rewindNotice, stripPhaseMarker, userEntryId } from "../web/src/adapters.ts";
 
 const PLAN = "「阶段：规划」";
@@ -86,6 +86,58 @@ test("the same text on an abandoned branch is never paired again", () => {
 	assert.equal(userEntryId(paired[0]!), "new");
 	// Without a leaf to follow, append order is all there is.
 	assert.equal(userEntryId(attachUserEntryIds([user(text)], entries)[0]!), "old");
+});
+
+test("a compaction keeps the opening line and marks the cut", () => {
+	const first = user(`${BUILD}\n现在做一个单端口实验`);
+	const kept = user(`${BUILD}\n继续`);
+	const entries = [
+		{ type: "message", id: "u1", parentId: null, timestamp: "2026-12-11T13:28:13.599Z", message: first },
+		{ type: "message", id: "a1", parentId: "u1", timestamp: "2026-12-11T13:28:20.000Z", message: { role: "assistant", content: [] } },
+		{
+			type: "compaction",
+			id: "c1",
+			parentId: "a1",
+			timestamp: "2026-12-11T13:38:19.640Z",
+			method: "snapcompact",
+			tokensBefore: 64899,
+			tokensAfter: 35743,
+			firstKeptEntryId: "a1",
+		},
+		{ type: "message", id: "u2", parentId: "c1", timestamp: "2026-12-11T13:40:00.000Z", message: kept },
+		// Off the active branch: a rewound copy of the opening line must stay hidden.
+		{ type: "message", id: "old", parentId: null, timestamp: "2026-12-11T13:00:00.000Z", message: user(`${BUILD}\n旧的一句`) },
+	];
+	const shown = displayTranscript(entries, "u2");
+	assert.equal(shown.length, 4);
+	assert.equal(shown[0]?.role, "user");
+	assert.equal(userEntryId(shown[0]!), "u1");
+	assert.equal(shown[1]?.role, "assistant");
+	assert.equal(shown[2]?.role, "compactionSummary");
+	assert.equal(shown[2]?.tokensBefore, 64899);
+	assert.equal(shown[2]?.tokensAfter, 35743);
+	assert.equal(shown[3]?.role, "user");
+	assert.equal(userEntryId(shown[3]!), "u2");
+});
+
+test("a snapcompact frame written twice is one marker", () => {
+	const cut = {
+		method: "snapcompact",
+		firstKeptEntryId: "a1",
+		tokensBefore: 100,
+		tokensAfter: 40,
+	};
+	const entries = [
+		{ type: "message", id: "u1", parentId: null, message: user(`${BUILD}\n第一句`) },
+		{ type: "compaction", id: "c1", parentId: "u1", ...cut },
+		{ type: "compaction", id: "c2", parentId: "c1", ...cut },
+		{ type: "message", id: "u2", parentId: "c2", message: user(`${BUILD}\n继续`) },
+	];
+	const shown = displayTranscript(entries, "u2");
+	assert.deepEqual(
+		shown.map(message => message.role),
+		["user", "compactionSummary", "user"],
+	);
 });
 
 test("omp's refusal codes are translated, and an unknown failure keeps its text", () => {
