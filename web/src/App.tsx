@@ -656,7 +656,11 @@ export default function App() {
 							}
 							onAbort={() =>
 								guard(async () => {
-									await api.abort(session.id);
+									const sessionId = session.id;
+									const result = await api.abort(sessionId);
+									if (!result.editorText) return;
+									draftSeq.current += 1;
+									setDraft({ id: draftSeq.current, sessionId, text: result.editorText });
 								})
 							}
 						/>

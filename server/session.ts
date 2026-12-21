@@ -73,6 +73,10 @@ interface RpcGetState {
  * each get `success` while the shell still looks busy. A settled snapshot, or an
  * idle one with nothing queued and no background job, means the turn is over.
  * Streaming, compacting, a queued follow-up, or pending async work keeps it.
+ *
+ * A plain omp `abort` holds queued follow-ups instead of sending them, so Stop
+ * withdraws that queue first. Anything still queued afterwards is a race with a
+ * new turn, and the button stays.
  */
 export function idleAfterUserAbort(input: {
 	streaming: boolean;
@@ -104,6 +108,42 @@ const PHASE_MARKER: Record<Phase, string> = {
 	build: "「阶段：执行」",
 	chat: "「阶段：聊天」",
 };
+
+interface RestoredQueueItem {
+	text?: unknown;
+}
+
+/** omp queue chips keep the phase line; the composer shows what the user typed. */
+export function stripPhaseMarker(text: string): string {
+	for (const marker of Object.values(PHASE_MARKER)) {
+		if (text.startsWith(marker)) return text.slice(marker.length).replace(/^\n/, "");
+	}
+	return text;
+}
+
+function queueTexts(value: unknown): string[] {
+	if (!Array.isArray(value)) return [];
+	const texts: string[] = [];
+	for (const item of value) {
+		if (typeof item === "string" && item.trim()) {
+			texts.push(item);
+			continue;
+		}
+		if (!item || typeof item !== "object") continue;
+		const text = (item as RestoredQueueItem).text;
+		if (typeof text === "string" && text.trim()) texts.push(text);
+	}
+	return texts;
+}
+
+/** Put withdrawn steering and follow-ups back into one composer draft. */
+export function editorTextFromRestoredQueue(data: unknown): string {
+	const bag = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
+	return [...queueTexts(bag.steering), ...queueTexts(bag.followUp)]
+		.map(text => stripPhaseMarker(text).trim())
+		.filter(text => text.length > 0)
+		.join("\n\n");
+}
 
 /** Told to the agent once, at spawn: how this shell expects it to behave. */
 const PROTOCOL_PROMPT = `This session is driven by PCB, a local app for people who do not write code.
@@ -809,6 +849,12 @@ export class PcbSession {
 				this.#broadcastSession();
 			}
 			this.#stateEpoch += 1;
+			// `session_settled` is the usual idle signal, but a held queue or a missed
+			// frame can leave the shell looking busy after omp is already done.
+			if (this.#status === "running" && data.isSettled === true) {
+				this.#status = "idle";
+				this.#broadcastSession();
+			}
 			this.#deps.hub.broadcast({ t: "state", sessionId: this.record.id, state: this.#state });
 		} catch (error) {
 			this.#deps.onLog?.(`[${this.record.id}] get_state: ${(error as Error).message}`);
@@ -1141,15 +1187,15 @@ export class PcbSession {
 		return { agentInvoked: data.agentInvoked !== false };
 	}
 
-	async abort(): Promise<void> {
+	async abort(): Promise<{ editorText?: string }> {
 		const epoch = this.#runEpoch;
 		const seen = this.#stateEpoch;
-		await this.#requireClient().call({ type: "abort" });
+		const editorText = await this.#abortAndRestoreQueue();
 		const state = await this.refreshState();
 		// A failed get_state leaves the previous snapshot. Don't trust it.
-		if (this.#stateEpoch === seen) return;
+		if (this.#stateEpoch === seen) return editorText ? { editorText } : {};
 		// A turn that started while this abort was in flight owns the button.
-		if (this.#runEpoch !== epoch) return;
+		if (this.#runEpoch !== epoch) return editorText ? { editorText } : {};
 		if (
 			idleAfterUserAbort({
 				streaming: state.streaming,
@@ -1162,6 +1208,46 @@ export class PcbSession {
 			this.#status = "idle";
 			this.#broadcastSession();
 		}
+		return editorText ? { editorText } : {};
+	}
+
+	/**
+	 * Stop is Esc: take queued user lines back, then abort. A plain `abort` holds
+	 * those lines, `isSettled` stays false, and the stop button never leaves.
+	 */
+	async #abortAndRestoreQueue(): Promise<string> {
+		const client = this.#requireClient();
+		const restored = await client.request({ type: "abort_and_restore_queue" });
+		if (restored.success !== false) return editorTextFromRestoredQueue(restored.data);
+		await client.call({ type: "abort" });
+		return this.#withdrawHeldQueue();
+	}
+
+	/** Older omp has no restore command: abort, then pull each held line out by hand. */
+	async #withdrawHeldQueue(): Promise<string> {
+		const client = this.#requireClient();
+		await this.refreshState();
+		const withdrawn: string[] = [];
+		for (const message of this.#state.queued.steering) {
+			const data = await client.call<{ removed?: boolean }>({
+				type: "remove_queued_message",
+				message,
+				queue: "steering",
+			});
+			if (data?.removed === true) withdrawn.push(message);
+		}
+		for (const message of this.#state.queued.followUp) {
+			const data = await client.call<{ removed?: boolean }>({
+				type: "remove_queued_message",
+				message,
+				queue: "followUp",
+			});
+			if (data?.removed === true) withdrawn.push(message);
+		}
+		return withdrawn
+			.map(text => stripPhaseMarker(text).trim())
+			.filter(text => text.length > 0)
+			.join("\n\n");
 	}
 
 	async setPhase(phase: Phase): Promise<void> {

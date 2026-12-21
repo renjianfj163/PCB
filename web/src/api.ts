@@ -126,7 +126,8 @@ export const api = {
 			body: JSON.stringify({ text, ...(images && images.length > 0 ? { images } : {}) }),
 		}),
 
-	abort: (id: string) => json<{ ok: true }>(`/api/sessions/${id}/abort`, { method: "POST" }),
+	abort: (id: string) =>
+		json<{ ok: true; editorText?: string }>(`/api/sessions/${id}/abort`, { method: "POST" }),
 
 	/** Ask omp to summarize the conversation and free context. */
 	compact: (id: string, customInstructions?: string) =>

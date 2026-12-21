@@ -900,8 +900,8 @@ export class App {
 					return;
 				}
 				case "abort": {
-					await session.abort();
-					this.#json(response, 200, { ok: true });
+					const restored = await session.abort();
+					this.#json(response, 200, { ok: true, ...restored });
 					return;
 				}
 				case "compact": {
