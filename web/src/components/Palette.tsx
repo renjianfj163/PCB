@@ -84,11 +84,14 @@ export function Palette({
 							<button
 								type="button"
 								className={position === index ? "active" : undefined}
+								title={item.title}
 								onMouseEnter={() => setIndex(position)}
 								onClick={() => pick(item)}
 							>
 								<span className="palette-group">{item.group}</span>
-								<span className="palette-title">{item.title}</span>
+								<span className="palette-title" title={item.title}>
+									{item.title}
+								</span>
 								{item.subtitle ? <span className="palette-sub">{item.subtitle}</span> : null}
 							</button>
 						</li>

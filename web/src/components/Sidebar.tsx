@@ -132,6 +132,7 @@ export function Sidebar({
 				<div
 					key={item.id}
 					className={`session-row${item.id === activeId ? " active" : ""}`}
+					title={item.name}
 					onClick={() => onSelectSession(item.id)}
 					role="button"
 					tabIndex={0}
@@ -140,7 +141,9 @@ export function Sidebar({
 					}}
 				>
 					<span className={`dot status-${item.status}`} aria-hidden />
-					<span className="session-name">{item.name}</span>
+					<span className="session-name" title={item.name}>
+						{item.name}
+					</span>
 					{item.phase === "plan" ? <span className="phase-chip small">{t("规划")}</span> : null}
 					{item.phase === "deepplan" ? <span className="phase-chip small">{t("深规划")}</span> : null}
 					<button
